@@ -1,0 +1,10 @@
+import { build } from "esbuild";
+import fs from "fs";
+const r = await build({ entryPoints: ["src/main.tsx"], bundle: true, minify: true, write: false, format: "iife", target: ["es2019"], define: { "process.env.NODE_ENV": '"production"' }, jsx: "automatic", charset: "utf8" });
+let js = r.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
+fs.mkdirSync("site", { recursive: true });
+fs.writeFileSync("site/app.check.js", js);
+const html = fs.readFileSync("template.html", "utf8").replace("/*__APP__*/", () => js);
+fs.writeFileSync("site/index.html", html);
+fs.writeFileSync("site/.nojekyll", "");
+console.log("built", html.length);

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="description" content="Find your reading level, see what is slowing you down, and get a daily plan with drills to fix it.">
+<title>Reading Grader</title>
+<style>
+:root{--font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,Helvetica,Arial,sans-serif;--bg:#ffffff;--page:#f6f6f4;--text:#16171a;--text2:#55585f;--text3:#8b8e95;--border:#e3e3e0;--border-strong:#16171a;--fill2:#ededea;--accent:#2f5bea;--accent-subtle:#e3eaff;--accent-deep:#1d3fb0;--danger:#c62828;--success:#1f7a3a;--warning:#c25e00;--primary-bg:#16171a;--primary-fg:#ffffff}
+@media (prefers-color-scheme:dark){:root{--bg:#1a1b1e;--page:#111214;--text:#f1f1f2;--text2:#b2b4ba;--text3:#7d8088;--border:#2e3035;--border-strong:#f1f1f2;--fill2:#2a2c31;--accent:#7c9cff;--accent-subtle:#24305a;--accent-deep:#a9bdff;--danger:#ff6b6b;--success:#4cc472;--warning:#ffa94d;--primary-bg:#f1f1f2;--primary-fg:#111214}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--page);color:var(--text);font-family:var(--font);-webkit-text-size-adjust:100%}
+body{padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+.page{max-width:760px;margin:0 auto;padding:20px 14px 60px}
+.page-head h1{font-size:28px;line-height:34px;margin:8px 0 6px;letter-spacing:-.01em}
+.summary{font-size:16px;line-height:24px;color:var(--text2);margin:0 0 16px}
+.section{background:var(--bg);border:1px solid var(--border);border-radius:16px;padding:16px;margin:0 0 14px}
+.section h2{font-size:19px;line-height:26px;margin:0 0 8px}
+.sec-toggle{all:unset;display:flex;justify-content:space-between;align-items:center;width:100%;cursor:pointer}
+.sec-toggle h2{margin:0}
+.chev{color:var(--text2);font-size:16px}
+.caption{font-size:14px;color:var(--text2);margin:-4px 0 10px}
+.sec-body{display:flex;flex-direction:column;gap:12px;margin-top:8px}
+.text{font-size:16px;line-height:24px;margin:0;color:var(--text)}
+.btn{font-family:var(--font);font-size:16px;line-height:20px;min-height:44px;padding:11px 16px;border-radius:12px;border:1px solid var(--border);background:var(--bg);color:var(--text);cursor:pointer;display:inline-flex;align-items:center;gap:8px;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+.btn:active{transform:scale(.98)}
+.btn-primary{background:var(--primary-bg);color:var(--primary-fg);border-color:var(--primary-bg);font-weight:600}
+.btn-quiet{background:transparent;border-color:transparent;color:var(--text2)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn-icon{font-size:12px}
+.field{display:flex;flex-direction:column;gap:6px}
+.field label{font-size:14px;color:var(--text2);font-weight:600}
+.field-row{display:flex;gap:8px}
+input,select{font-family:var(--font);font-size:16px;min-height:44px;padding:10px 12px;border-radius:12px;border:1px solid var(--border);background:var(--bg);color:var(--text);flex:1;min-width:0;width:100%}
+input:focus,select:focus{outline:2px solid var(--accent);outline-offset:1px}
+.seg{display:flex;background:var(--fill2);border-radius:12px;padding:3px;gap:3px}
+.seg button{flex:1;font-family:var(--font);font-size:14px;min-height:38px;border:0;border-radius:9px;background:transparent;color:var(--text2);cursor:pointer}
+.seg button.on{background:var(--bg);color:var(--text);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.12)}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th{font-weight:600;color:var(--text2);border-bottom:1px solid var(--border);padding:8px 6px;white-space:nowrap}
+td{border-bottom:1px solid var(--border);padding:8px 6px;vertical-align:middle}
+td .btn{min-height:34px;padding:6px 10px;font-size:14px}
+.tone-success{color:var(--success)}.tone-warning{color:var(--warning)}.tone-danger{color:var(--danger)}
+.bars{display:flex;flex-direction:column;gap:10px}
+.bar-top{display:flex;justify-content:space-between;gap:8px;font-size:14px;margin-bottom:4px}
+.bar-val{font-weight:600;white-space:nowrap}.muted{color:var(--text2);font-weight:400}
+.bar-track{height:8px;background:var(--fill2);border-radius:4px;overflow:hidden}
+.bar-fill{height:100%;background:var(--accent);border-radius:4px}
+.metrics{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px}
+.metric{border:1px solid var(--border);border-radius:12px;padding:12px}
+.m-val{font-size:22px;line-height:28px;font-weight:700}
+.m-label{font-size:13px;color:var(--text2)}.m-detail{font-size:12px;color:var(--text3);margin-top:2px}
+.steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:12px}
+.steps li{display:flex;gap:12px;align-items:flex-start}
+.step-n{flex:none;width:26px;height:26px;border-radius:13px;background:var(--fill2);display:inline-flex;align-items:center;justify-content:center;font-size:13px;font-weight:700}
+.step-t{font-weight:600;font-size:16px;line-height:22px}.step-d{font-size:15px;line-height:22px;color:var(--text2)}
+.list{margin:0;padding-left:22px;font-size:15px;line-height:23px}.list li{margin:3px 0}
+.callout{border-left:4px solid var(--accent);background:var(--accent-subtle);border-radius:10px;padding:12px 14px;font-size:15px;line-height:22px}
+.callout-warning{border-left-color:var(--warning);background:var(--fill2)}
+.callout-lead{font-weight:700;margin-bottom:2px}
+.code{position:relative}
+.code pre{margin:0;padding:12px;background:var(--fill2);border-radius:10px;font-size:12px;line-height:17px;white-space:pre-wrap;word-break:break-all;overflow:auto}
+.code-copy{position:absolute;top:6px;right:6px;min-height:32px;padding:4px 10px;font-size:13px}
+.chart figcaption{font-size:13px;color:var(--text2);margin-bottom:4px}
+.chart svg{width:100%;height:auto}
+.chart .axis{stroke:var(--border)}.chart .line{stroke:var(--accent);stroke-width:3}
+.chart .dot{fill:var(--accent)}.chart .pt{fill:var(--text);font-size:13px;font-weight:600}.chart .xl{fill:var(--text2);font-size:12px}
+.rows{display:flex;flex-direction:column}
+.row{display:flex;justify-content:space-between;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--border)}
+.row:last-child{border-bottom:0}
+.row-t{font-size:15px;line-height:21px;font-weight:600}.row-d{font-size:14px;line-height:20px;color:var(--text2);margin-top:2px}.row-m{font-size:12px;color:var(--text3);margin-top:2px}
+.pill{flex:none;font-size:12px;padding:3px 8px;border-radius:999px;background:var(--fill2);white-space:nowrap}
+.foot{max-width:760px;margin:0 auto;padding:0 14px 30px;font-size:12px;color:var(--text3)}
+#root:empty::before{content:"Loading Reading Grader…";display:block;padding:40px 16px;text-align:center;color:var(--text2)}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<noscript><p style="padding:20px">Reading Grader needs JavaScript turned on.</p></noscript>
+<script>/*__APP__*/</script>
+</body>
+</html>
