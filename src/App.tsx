@@ -174,13 +174,37 @@ interface Store { profiles: Record<string, Profile>; last: string | null }
 
 function passes(a: Attempt): boolean { return a.score >= 0.8 && (!a.oral || a.oral.accuracy >= 0.95); }
 
+function hasProfile(ps: Record<string, Profile>, key: string): boolean { return Object.prototype.hasOwnProperty.call(ps, key); }
+function validTest(t: any): boolean {
+  return !!t && typeof t.id === "string" && typeof t.date === "string" && Array.isArray(t.attempts) && t.attempts.length > 0 && !!t.habits && typeof t.habits === "object" &&
+    t.attempts.every((a: any) => !!a && Number.isInteger(a.idx) && a.idx >= 0 && a.idx < PASSAGES.length && Array.isArray(a.correct) && Array.isArray(a.tapped) && typeof a.score === "number" && typeof a.wpm === "number" && typeof a.seconds === "number" && (!a.oral || (Array.isArray(a.oral.flags) && Array.isArray(a.oral.extra))));
+}
+function validProfile(p: any): p is Profile {
+  return !!p && typeof p.name === "string" && p.name.trim().length > 0 && Array.isArray(p.tests) && p.tests.every(validTest);
+}
 const KEY = "reading-grader-v1";
+const RESUME_KEY = "reading-grader-resume-v1";
+interface ResumeRec { test: any; habits: Record<string, string> }
+function loadResume(user: string | null): ResumeRec | null {
+  if (!user) return null;
+  try { const all = JSON.parse(window.localStorage.getItem(RESUME_KEY) || "{}"); const r = Object.prototype.hasOwnProperty.call(all, user) ? all[user] : null; return r && r.test && Array.isArray(r.test.attempts) && r.test.attempts.length > 0 && Number.isInteger(r.test.current) && r.test.current >= 0 && r.test.current < PASSAGES.length ? r : null; } catch (e) { return null; }
+}
+function saveResume(user: string, rec: ResumeRec | null) {
+  try { const all = JSON.parse(window.localStorage.getItem(RESUME_KEY) || "{}"); if (rec) all[user] = rec; else delete all[user]; window.localStorage.setItem(RESUME_KEY, JSON.stringify(all)); } catch (e) { /* storage unavailable */ }
+}
 function loadStore(): { store: Store; ok: boolean } {
   try {
     const raw = window.localStorage.getItem(KEY);
     if (raw) {
       const s = JSON.parse(raw) as Store;
-      if (s && s.profiles) return { store: { profiles: s.profiles, last: s.last ?? null }, ok: true };
+      if (s && s.profiles && typeof s.profiles === "object") {
+        const profiles: Record<string, Profile> = {};
+        Object.keys(s.profiles).forEach((k: string) => {
+          const p = s.profiles[k];
+          if (p && typeof p.name === "string" && Array.isArray(p.tests)) profiles[k] = { ...p, tests: p.tests.filter(validTest), vocab: p.vocab && typeof p.vocab === "object" ? p.vocab : {}, practice: Array.isArray(p.practice) ? p.practice : [], oralPractice: Array.isArray(p.oralPractice) ? p.oralPractice : [] };
+        });
+        return { store: { profiles, last: s.last && Object.prototype.hasOwnProperty.call(profiles, s.last) ? s.last : null }, ok: true };
+      }
     }
     return { store: { profiles: {}, last: null }, ok: true };
   } catch (e) {
@@ -202,17 +226,56 @@ const HABITS: { key: string; q: string; options: string[] }[] = [
 const ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
 const TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
 function numWords(n: number): string { if (n < 20) return ONES[n]; return TENS[Math.floor(n / 10)] + (n % 10 ? " " + ONES[n % 10] : ""); }
+function cardinal(n: number): string {
+  if (n < 100) return numWords(n);
+  if (n < 1000) return ONES[Math.floor(n / 100)] + " hundred" + (n % 100 ? " " + numWords(n % 100) : "");
+  if (n < 1000000) return cardinal(Math.floor(n / 1000)) + " thousand" + (n % 1000 ? " " + cardinal(n % 1000) : "");
+  if (n < 1000000000) return cardinal(Math.floor(n / 1000000)) + " million" + (n % 1000000 ? " " + cardinal(n % 1000000) : "");
+  return String(n);
+}
+// Numbers are turned into the words people say, on both the passage side and the speech side, so "1956",
+// "nineteen fifty-six" and "41,000" all line up with what a reader actually says.
+function numberWordsFor(t: string): string[] {
+  const v = parseInt(t, 10);
+  if (t.length > 9 || isNaN(v)) return [t];
+  if (t.length === 4 && v >= 1100 && v <= 2099 && !(v >= 2000 && v <= 2009)) {
+    const hi = Math.floor(v / 100), lo = v % 100;
+    return (cardinal(hi) + (lo === 0 ? " hundred" : lo < 10 ? " oh " + ONES[lo] : " " + numWords(lo))).split(" ");
+  }
+  return cardinal(v).split(" ");
+}
 const HOMO: Record<string, string> = { too: "to", two: "to", their: "there", theyre: "there", four: "for", fore: "for", write: "right", know: "no", buy: "by", bye: "by", won: "one", our: "hour", hear: "here", wait: "weight", piece: "peace", knew: "new", whole: "hole", ok: "okay", seen: "scene", weak: "week", road: "rode", sea: "see", sun: "son", tail: "tale" };
+// Contractions are expanded on both sides ("don't" and "do not" match), so a reader or the recognizer using either form is not flagged.
 function normTokens(w: string): string[] {
-  const s = w.toLowerCase().replace(/[’'`]/g, "").replace(/[-–—/]/g, " ").replace(/[^a-z0-9 ]/g, "");
+  let s = w.toLowerCase().replace(/[’`]/g, "'");
+  s = s.replace(/(\d),(?=\d{3}(\D|$))/g, "$1").replace(/(\d)\.(\d)/g, "$1 point $2").replace(/(\d):(\d)/g, "$1 $2").replace(/\$(\d+)/g, "$1 dollars").replace(/%/g, " percent");
+  const pre: string[] = [];
+  const parts = s.split(/[-–—/\s]+/).filter((x: string) => x);
+  parts.forEach((q: string) => {
+    if (/^(can|ca)n't$/.test(q) || q === "cannot") { pre.push("can", "not"); return; }
+    if (q === "won't") { pre.push("will", "not"); return; }
+    if (q === "let's") { pre.push("let", "us"); return; }
+    const m = q.match(/^([a-z]+)(n't|'m|'re|'ve|'ll|'d)$/);
+    if (m) { pre.push(m[1]); pre.push(m[2] === "n't" ? "not" : m[2] === "'m" ? "am" : m[2] === "'re" ? "are" : m[2] === "'ve" ? "have" : m[2] === "'ll" ? "will" : "would"); return; }
+    pre.push(q);
+  });
   const out: string[] = [];
-  s.split(/\s+/).filter((x: string) => x).forEach((t: string) => {
-    if (/^\d+$/.test(t) && t.length <= 2) numWords(parseInt(t, 10)).split(" ").forEach((x: string) => out.push(x));
-    else out.push(t);
+  pre.forEach((q: string) => {
+    q.replace(/'/g, "").replace(/[^a-z0-9 ]/g, "").split(/\s+/).filter((x: string) => x).forEach((t: string) => {
+      if (/^\d+$/.test(t)) numberWordsFor(t).forEach((x: string) => out.push(x));
+      else out.push(t);
+    });
   });
   return out;
 }
-function speechTokens(text: string): string[] { return text.split(/\s+/).reduce((acc: string[], w: string) => acc.concat(normTokens(w)), []); }
+function speechTokens(text: string): string[] {
+  const toks = text.split(/\s+/).reduce((acc: string[], w: string) => acc.concat(normTokens(w)), []);
+  const out: string[] = [];
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i] === "d" && toks[i + 1] === "c") { out.push("dc"); i++; } else out.push(toks[i]);
+  }
+  return out;
+}
 function canon(t: string): string { return HOMO[t] || t; }
 function lev(a: string, b: string): number {
   const m = a.length, n = b.length;
@@ -303,9 +366,32 @@ function align(P: string[], H: string[], prefix: boolean): Align {
   return { stat, said, hypTok, ins, end: bi };
 }
 
+// Re-aligns each listening session starting at the word where the previous one stopped, so a pause, a review or a
+// drill in the middle of a passage never loses the reader's place.
+function alignSegs(P: string[], segs: string[][]): Align {
+  const n = P.length;
+  const stat: TokStat[] = new Array(n).fill("none");
+  const said: string[] = new Array(n).fill("");
+  const hypTok: number[] = [];
+  const ins: { at: number; word: string; j: number }[] = [];
+  let lastIdx = -1;
+  segs.forEach((H: string[], i: number) => { if (H.length) lastIdx = i; });
+  let base = 0, jbase = 0;
+  segs.forEach((H: string[], si: number) => {
+    if (!H.length) return;
+    const a = align(P.slice(base), H, true);
+    const lim = si === lastIdx ? n - base : a.end;
+    for (let i = 0; i < lim; i++) { stat[base + i] = a.stat[i]; said[base + i] = a.said[i]; }
+    a.hypTok.forEach((t: number, j: number) => { hypTok[jbase + j] = t >= 0 ? base + t : -1; });
+    a.ins.forEach((x: { at: number; word: string; j: number }) => ins.push({ at: base + x.at, word: x.word, j: jbase + x.j }));
+    jbase += H.length; base += a.end;
+  });
+  return { stat, said, hypTok, ins, end: base };
+}
+
 type DStat = "pending" | "ok" | "mis" | "skip" | "stumble";
 interface Reading { dstat: DStat[]; said: string[]; pauseGap: number[]; cursor: number; counts: { mis: number; skip: number; stumble: number; pause: number }; stumbleEvents: number; extra: string[]; medPauses: number }
-function readStats(md: Model, al: Align, times: number[], final: boolean): Reading {
+function readStats(md: Model, al: Align, times: number[], final: boolean, settle: boolean = false): Reading {
   const nW = md.words.length, n = md.toks.length;
   const dstat: DStat[] = new Array(nW).fill("pending");
   const said: string[] = new Array(nW).fill("");
@@ -321,7 +407,7 @@ function readStats(md: Model, al: Align, times: number[], final: boolean): Readi
     else if (st.some((s: TokStat) => s === "sub" || s === "del")) { dstat[d] = "mis"; said[d] = sd; }
     else dstat[d] = "ok";
   }
-  if (!final && al.end > 0) { const ld = md.tokDisp[al.end - 1]; if (dstat[ld] === "mis") dstat[ld] = "pending"; }
+  if (!final && !settle && al.end > 0) { const ld = md.tokDisp[al.end - 1]; if (dstat[ld] === "mis") dstat[ld] = "pending"; }
   let stumbleEvents = 0, lastJ = -9;
   const extra: string[] = [];
   [...al.ins].sort((a: { j: number }, b: { j: number }) => a.j - b.j).forEach((x: { at: number; word: string; j: number }) => {
@@ -337,8 +423,14 @@ function readStats(md: Model, al: Align, times: number[], final: boolean): Readi
     } else extra.push(x.word);
   });
   let medPauses = 0;
+  // Some browsers hand over several words at once. Words that arrive together share a timestamp, so the wait before a
+  // batch is reduced by the time the previous batch takes to say (about 0.35s a word); otherwise normal reading would look like hesitation.
+  let bs = 0;
   for (let j = 1; j < times.length && j < al.hypTok.length; j++) {
-    const gap = times[j] - times[j - 1];
+    if (times[j] === times[j - 1]) continue;
+    const b = j - bs;
+    const gap = times[j] - times[j - 1] - Math.max(0, b - 1) * 350;
+    bs = j;
     if (gap >= 1000 && gap < 1800) medPauses++;
     if (gap >= 1800) { const t = al.hypTok[j]; if (t >= 0) { const d = md.tokDisp[t]; pauseGap[d] = Math.max(pauseGap[d], gap); } }
   }
@@ -351,8 +443,8 @@ function readStats(md: Model, al: Align, times: number[], final: boolean): Readi
   return { dstat, said, pauseGap, cursor, counts, stumbleEvents, extra, medPauses };
 }
 
-function buildOral(md: Model, al: Align, times: number[], norm: number): OralResult {
-  const r = readStats(md, al, times, true);
+function buildOral(md: Model, al: Align, times: number[], norm: number, partial: boolean = false): OralResult {
+  const r = readStats(md, al, times, !partial, partial);
   const nW = md.words.length;
   const wordsRead = r.cursor;
   const t0 = times.length ? times[0] : 0, t1 = times.length ? times[times.length - 1] : 0;
@@ -401,7 +493,8 @@ function speak(parts: { text: string; rate: number }[]) {
     const w = window as any;
     const ss = w.speechSynthesis;
     if (!ss) return;
-    ss.cancel();
+    if (ss.speaking || ss.pending) ss.cancel();
+    try { ss.resume(); } catch (e) { /* not paused */ }
     parts.forEach((p: { text: string; rate: number }) => { const u = new w.SpeechSynthesisUtterance(p.text); u.lang = "en-US"; u.rate = p.rate; ss.speak(u); });
   } catch (e) { /* speech output not available */ }
 }
@@ -936,7 +1029,7 @@ function PacingDrill({ text, wpm, chunk }: { text: string; wpm: number; chunk: n
         ))}
       </div>
       <ButtonRow>
-        {!running && !done && <Button label={pos < 0 ? "Start" : "Resume"} icon="play" variant="primary" onClick={() => setRunning(true)} />}
+        {!running && !done && <Button label={pos < 0 ? "Start" : "Resume"} icon="play" variant="primary" onClick={() => { if (pos < 0) setPos(0); setRunning(true); }} />}
         {running && <Button label="Pause" onClick={() => setRunning(false)} />}
         <Button label="Restart" icon="refresh" onClick={() => { setPos(-1); setRunning(false); }} />
         <span style={{ fontSize: 14, color: theme.text.secondary }}>
@@ -951,57 +1044,93 @@ function ReadAloud({ text, norm, onDone, onSkip }: { text: string; norm: number;
   const theme = useGrokTheme();
   const model = useMemo(() => buildModel(text), [text]);
   const hasSR = getSR() !== null;
-  const [status, setStatus] = useState<"idle" | "listening" | "done" | "error">(hasSR ? "idle" : "error");
+  type RStatus = "idle" | "listening" | "paused" | "done" | "error";
+  const [status, setStatusState] = useState<RStatus>(hasSR ? "idle" : "error");
   const [err, setErr] = useState<string>(hasSR ? "" : UNSUPPORTED_MSG);
-  const [hyp, setHyp] = useState<string[]>([]);
+  const [segs, setSegs] = useState<string[][]>([]);
   const [heard, setHeard] = useState<string>("");
   const [count, setCount] = useState<number | null>(null);
   const [quiet, setQuiet] = useState<boolean>(false);
   const [finalR, setFinalR] = useState<OralResult | null>(null);
+  const [pauseMsg, setPauseMsg] = useState<string>("");
+  const [askFinish, setAskFinish] = useState<boolean>(false);
+  const [review, setReview] = useState<{ r: OralResult; sel: number; k: number } | null>(null);
   const recRef = useRef<any>(null);
   const activeRef = useRef<boolean>(false);
+  const doneRef = useRef<boolean>(false);
+  const genRef = useRef<number>(0);
+  const statusRef = useRef<RStatus>(hasSR ? "idle" : "error");
+  const segsRef = useRef<{ H: string[]; T: number[] }[]>([{ H: [], T: [] }]);
   const committedRef = useRef<string[]>([]);
   const committedTextRef = useRef<string>("");
   const sessionRef = useRef<string[]>([]);
   const sessionTextRef = useRef<string>("");
-  const timesRef = useRef<number[]>([]);
-  const hypRef = useRef<string[]>([]);
+  const heardPrevRef = useRef<string>("");
   const keyRef = useRef<string>("");
   const lastChangeRef = useRef<number>(0);
-  const startRef = useRef<number>(0);
+  const segStartRef = useRef<number>(0);
+  const offRef = useRef<number>(0);
+  const pausedAtRef = useRef<number>(0);
   const nearRef = useRef<boolean>(false);
   const restartsRef = useRef<number[]>([]);
+  const fixMapRef = useRef<Record<string, { fixed: boolean; tries: number }>>({});
   const boxRef = useRef<HTMLDivElement>(null);
   const finishRef = useRef<() => void>(() => undefined);
+  const pauseRef = useRef<(m: string) => void>(() => undefined);
 
-  const al = useMemo(() => align(model.toks, hyp, true), [model, hyp]);
-  const live = useMemo(() => readStats(model, al, timesRef.current, !!finalR), [model, al, finalR]);
+  const go = (s: RStatus) => { statusRef.current = s; setStatusState(s); };
+  const now = (): number => Date.now() - offRef.current;
+  const flatT = (): number[] => segsRef.current.reduce((a: number[], s: { H: string[]; T: number[] }) => a.concat(s.T), []);
+  const hasHyp = (): boolean => segsRef.current.some((s: { H: string[] }) => s.H.length > 0);
+  const applyFixes = (r: OralResult): OralResult => ({ ...r, flags: r.flags.map((f: OralFlag) => { const m = fixMapRef.current[`${f.type}:${f.d}`]; return m ? { ...f, fixed: !!f.fixed || m.fixed, tries: Math.max(f.tries || 0, m.tries) } : f; }) });
+  const recordFixes = (r: OralResult) => { r.flags.forEach((f: OralFlag) => { if (f.fixed || f.tries) fixMapRef.current[`${f.type}:${f.d}`] = { fixed: !!f.fixed, tries: f.tries || 0 }; }); };
+
+  const al = useMemo(() => alignSegs(model.toks, segs), [model, segs]);
+  const settled = status === "paused" || !!finalR;
+  const live = useMemo(() => readStats(model, al, flatT(), !!finalR, settled), [model, al, finalR, settled]);
   const n = model.toks.length;
-  const lastSentWord = model.sentStart[model.sentStart.length - 1];
-  const lastSentTok = model.dispTok[lastSentWord] && model.dispTok[lastSentWord].length ? model.dispTok[lastSentWord][0] : 0;
-  nearRef.current = n > 0 && al.end >= Math.min(Math.max(0, lastSentTok - 2), Math.floor(n * 0.85));
+  nearRef.current = n > 0 && n - al.end <= 6;
 
   const stopRec = () => { try { if (recRef.current) recRef.current.abort(); } catch (e) { /* already stopped */ } };
-  const fail = (msg: string) => { activeRef.current = false; stopRec(); setStatus("error"); setErr(msg); setCount(null); };
+  const fail = (msg: string) => { activeRef.current = false; genRef.current++; stopRec(); go("error"); setErr(msg); setCount(null); };
 
   const finish = () => {
-    if (!activeRef.current) return;
-    activeRef.current = false;
+    if (doneRef.current) return;
+    doneRef.current = true; activeRef.current = false; genRef.current++;
     try { if (recRef.current) recRef.current.stop(); } catch (e) { /* already stopped */ }
-    setCount(null);
-    const H = hypRef.current;
-    if (H.length === 0) { setStatus("idle"); setErr("We didn't hear any reading. Tap Start reading aloud and read out loud, or skip read-aloud."); return; }
-    const r = buildOral(model, align(model.toks, H, true), timesRef.current, norm);
-    setFinalR(r); setStatus("done");
+    setCount(null); setAskFinish(false); setReview(null);
+    if (!hasHyp()) { doneRef.current = false; go("idle"); setErr("We didn't hear any reading. Tap Start reading aloud and read out loud, or skip read-aloud."); return; }
+    const r = applyFixes(buildOral(model, alignSegs(model.toks, segsRef.current.map((s: { H: string[] }) => s.H)), flatT(), norm));
+    setFinalR(r); go("done");
     onDone(r);
   };
   finishRef.current = finish;
 
+  // Mid-passage silence, a dropped connection or iOS ending recognition early never ends the passage:
+  // it pauses listening and keeps the exact reading position (segments + cursor + timer offset).
+  const pauseNow = (msg: string) => {
+    if (statusRef.current !== "listening") return;
+    activeRef.current = false; genRef.current++;
+    stopRec();
+    heardPrevRef.current = (heardPrevRef.current + " " + committedTextRef.current + " " + sessionTextRef.current).trim();
+    committedRef.current = []; committedTextRef.current = ""; sessionRef.current = []; sessionTextRef.current = "";
+    pausedAtRef.current = Date.now();
+    setCount(null); setQuiet(false); setPauseMsg(msg); go("paused");
+  };
+  pauseRef.current = pauseNow;
+
+  const trouble = (msg: string, fallback: string) => {
+    if (hasHyp()) { if (nearRef.current) finishRef.current(); else pauseRef.current(msg); }
+    else fail(fallback);
+  };
+
   const launch = (SR: any) => {
     let rec: any;
     try { rec = new SR(); } catch (e) { fail(UNSUPPORTED_MSG); return; }
+    const myGen = ++genRef.current;
     rec.lang = "en-US"; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
     rec.onresult = (e: any) => {
+      if (myGen !== genRef.current) return;
       let fin = "", inter = "";
       for (let k = 0; k < e.results.length; k++) { const r = e.results[k]; if (r.isFinal) fin += r[0].transcript + " "; else inter += r[0].transcript + " "; }
       const sText = (fin + inter).trim();
@@ -1010,81 +1139,136 @@ function ReadAloud({ text, norm, onDone, onSkip }: { text: string; norm: number;
       const all = committedRef.current.concat(sess);
       const key = all.join(" ");
       if (key !== keyRef.current) {
-        const now = Date.now();
-        const t = timesRef.current.slice(0, all.length);
-        for (let j = t.length; j < all.length; j++) t.push(now);
-        timesRef.current = t; keyRef.current = key; hypRef.current = all;
-        if (all.length > 0) lastChangeRef.current = now;
-        setHyp(all); setHeard((committedTextRef.current + " " + sText).trim());
+        const t = now();
+        const cur = segsRef.current[segsRef.current.length - 1];
+        const T = cur.T.slice(0, all.length);
+        for (let j = T.length; j < all.length; j++) T.push(t);
+        cur.H = all; cur.T = T; keyRef.current = key;
+        if (all.length > 0) lastChangeRef.current = t;
+        setSegs(segsRef.current.map((s: { H: string[] }) => s.H));
+        setHeard((heardPrevRef.current + " " + committedTextRef.current + " " + sText).trim());
       }
     };
     rec.onerror = (e: any) => {
+      if (myGen !== genRef.current) return;
       const c = e && e.error;
-      if (c === "not-allowed" || c === "service-not-allowed" || c === "audio-capture") { if (hypRef.current.length > 0) finishRef.current(); else fail(MIC_MSG); }
-      else if (c === "network") fail("Speech recognition needs an internet connection. Check your connection and try again, or skip read-aloud.");
+      if (c === "not-allowed" || c === "service-not-allowed" || c === "audio-capture") trouble(MIC_MSG, MIC_MSG);
+      else if (c === "network") trouble("Lost the connection that speech recognition needs. Your place is saved. Check your internet, then tap Continue reading from here.", "Speech recognition needs an internet connection. Check your connection and try again, or skip read-aloud.");
       else if (c === "language-not-supported") fail(UNSUPPORTED_MSG);
     };
     rec.onend = () => {
+      if (myGen !== genRef.current) return;
       committedRef.current = committedRef.current.concat(sessionRef.current);
       committedTextRef.current = (committedTextRef.current + " " + sessionTextRef.current).trim();
       sessionRef.current = []; sessionTextRef.current = "";
       if (activeRef.current) {
-        const now = Date.now();
-        restartsRef.current = restartsRef.current.filter((t: number) => now - t < 4000).concat(now);
-        if (restartsRef.current.length > 6) { if (hypRef.current.length > 0) finishRef.current(); else fail("Speech recognition keeps stopping in this browser. Try Chrome or Safari, or skip read-aloud."); return; }
-        window.setTimeout(() => { if (activeRef.current) launch(SR); }, 120);
+        const t = Date.now();
+        restartsRef.current = restartsRef.current.filter((x: number) => t - x < 4000).concat(t);
+        if (restartsRef.current.length > 6) { trouble("Listening keeps stopping on this device. Your place is saved. Tap Continue reading from here to keep going.", "Speech recognition keeps stopping in this browser. Try Safari or Chrome, or skip read-aloud."); return; }
+        window.setTimeout(() => { if (activeRef.current && myGen === genRef.current) launch(SR); }, 120);
       }
     };
     recRef.current = rec;
-    try { rec.start(); } catch (e) { if (hypRef.current.length > 0) finishRef.current(); else fail(MIC_MSG); }
+    try { rec.start(); } catch (e) { trouble(MIC_MSG, MIC_MSG); }
   };
 
   const start = () => {
     const SR = getSR();
     if (!SR) { fail(UNSUPPORTED_MSG); return; }
-    committedRef.current = []; committedTextRef.current = ""; sessionRef.current = []; sessionTextRef.current = "";
-    timesRef.current = []; hypRef.current = []; keyRef.current = ""; lastChangeRef.current = 0; startRef.current = Date.now(); restartsRef.current = [];
-    setHyp([]); setHeard(""); setCount(null); setQuiet(false); setErr(""); setFinalR(null);
-    activeRef.current = true; setStatus("listening");
+    segsRef.current = [{ H: [], T: [] }];
+    committedRef.current = []; committedTextRef.current = ""; sessionRef.current = []; sessionTextRef.current = ""; heardPrevRef.current = "";
+    keyRef.current = ""; lastChangeRef.current = 0; segStartRef.current = 0; offRef.current = 0; restartsRef.current = []; fixMapRef.current = {};
+    doneRef.current = false;
+    setSegs([]); setHeard(""); setCount(null); setQuiet(false); setErr(""); setFinalR(null); setPauseMsg(""); setAskFinish(false); setReview(null);
+    activeRef.current = true; go("listening");
+    segStartRef.current = now();
     launch(SR);
+  };
+
+  // Resume from the saved spot: new speech is re-aligned starting at the saved word, and the time spent paused is not counted.
+  const resume = () => {
+    const SR = getSR();
+    if (!SR) { fail(UNSUPPORTED_MSG); return; }
+    offRef.current += Date.now() - pausedAtRef.current;
+    const last = segsRef.current[segsRef.current.length - 1];
+    if (last.H.length > 0) segsRef.current.push({ H: [], T: [] });
+    keyRef.current = ""; restartsRef.current = [];
+    lastChangeRef.current = now(); segStartRef.current = now();
+    setReview(null); setPauseMsg(""); setAskFinish(false); setErr(""); setQuiet(false); setCount(null);
+    activeRef.current = true; go("listening");
+    launch(SR);
+  };
+
+  const pressDone = () => {
+    if (!hasHyp() || nearRef.current) { finish(); return; }
+    pauseNow("");
+    setAskFinish(true);
+  };
+
+  const openReview = (d?: number) => {
+    if (statusRef.current !== "paused") return;
+    const r = applyFixes(buildOral(model, alignSegs(model.toks, segsRef.current.map((s: { H: string[] }) => s.H)), flatT(), norm, true));
+    if (!r.flags.length) return;
+    let sel = 0;
+    if (d !== undefined) { const i = r.flags.findIndex((f: OralFlag) => f.d === d || (f.type === "skip" && d >= f.d && d < f.d + (f.len || 1))); if (i >= 0) sel = i; }
+    setReview({ r, sel, k: Date.now() });
   };
 
   useEffect(() => {
     if (status !== "listening") return;
     const id = window.setInterval(() => {
-      const now = Date.now();
-      if (!lastChangeRef.current) { setQuiet(now - startRef.current > 9000); return; }
+      if (statusRef.current !== "listening") return;
+      const t = now();
+      const cur = segsRef.current[segsRef.current.length - 1];
+      if (!cur || cur.H.length === 0) {
+        const idle = t - segStartRef.current;
+        setCount(null);
+        if (segsRef.current.length > 1) { setQuiet(idle > 6000); if (idle > 12000) pauseRef.current("Didn't hear anything. Your place is saved. Tap Continue reading from here when you're ready."); }
+        else setQuiet(idle > 9000);
+        return;
+      }
       setQuiet(false);
-      const sil = now - lastChangeRef.current;
-      const near = nearRef.current;
-      const show = near ? 600 : 3000;
-      const end = near ? 2200 : 5800;
-      if (sil >= end) finishRef.current();
-      else if (sil >= show) setCount(Math.ceil((end - sil) / 100) / 10);
-      else setCount(null);
+      const sil = t - lastChangeRef.current;
+      if (nearRef.current) {
+        const end = 2200;
+        if (sil >= end) finishRef.current();
+        else if (sil >= 600) setCount(Math.ceil((end - sil) / 100) / 10);
+        else setCount(null);
+      } else {
+        setCount(null);
+        if (sil >= 5800) pauseRef.current("Silence in the middle of a passage only pauses it. Keep reading from the highlighted word.");
+      }
     }, 200);
     return () => window.clearInterval(id);
   }, [status]);
 
-  useEffect(() => () => { activeRef.current = false; try { if (recRef.current) recRef.current.abort(); } catch (e) { /* already stopped */ } }, []);
+  useEffect(() => () => { activeRef.current = false; genRef.current++; try { if (recRef.current) recRef.current.abort(); } catch (e) { /* already stopped */ } }, []);
 
   useEffect(() => {
     const c = boxRef.current;
-    if (!c || status !== "listening") return;
+    if (!c || (status !== "listening" && status !== "paused")) return;
     const el = c.querySelector("[data-cur='1']") as HTMLElement | null;
     if (el) { const top = el.offsetTop; if (top < c.scrollTop + 20 || top > c.scrollTop + c.clientHeight - 80) c.scrollTop = Math.max(0, top - 100); }
   }, [live.cursor, status]);
 
   const cnt = live.counts;
+  const nW = model.words.length;
   const colorFor = (s: DStat): string => s === "ok" ? theme.text.success : s === "mis" ? theme.text.danger : s === "skip" ? theme.text.tertiary : s === "stumble" ? theme.text.warning : theme.text.primary;
   const markFor = (s: DStat, pause: boolean): string => s === "mis" ? "×" : s === "skip" ? "–" : s === "stumble" ? "↺" : pause ? "‖" : "";
   const heardTail = heard.split(/\s+/).filter((x: string) => x).slice(-30).join(" ");
+  const curSegEmpty = segsRef.current[segsRef.current.length - 1].H.length === 0;
+  const resumeWord = live.cursor < nW ? cleanWord(model.words[live.cursor]) || model.words[live.cursor] : "";
   const statusLine = status === "listening"
-    ? (count !== null ? `Finishing… ${count.toFixed(1)}s. Keep reading to cancel.` : quiet ? "Not hearing anything yet. Check that the microphone is allowed, then read out loud." : "Listening. Read out loud at your normal pace.")
+    ? (count !== null ? `Finishing… ${count.toFixed(1)}s. Keep reading to cancel.`
+      : segsRef.current.length > 1 && curSegEmpty ? (quiet ? "Not hearing anything yet. Read from the highlighted word." : `Continue reading from here${resumeWord ? `: “${resumeWord}”` : ""}.`)
+      : quiet ? "Not hearing anything yet. Check that the microphone is allowed, then read out loud." : "Listening. Read out loud at your normal pace. A pause in the middle just pauses it.")
+    : status === "paused" ? `Paused at word ${Math.min(live.cursor + 1, nW)} of ${nW}. Your place is saved. Tap Continue reading from here.`
     : status === "done" ? "Reading scored." : status === "idle" ? "Tap Start reading aloud, then read the passage out loud. It ends by itself when you stop at the end." : "";
+  const flagged = (d: number): boolean => { const s = live.dstat[d]; return status === "paused" && (s === "mis" || s === "skip" || s === "stumble"); };
   return (
     <div style={{ fontFamily: theme.font.family }}>
-      {statusLine && <div style={{ fontSize: 15, lineHeight: "22px", color: theme.text.primary, fontWeight: count !== null ? theme.weight.semibold : theme.weight.regular, marginBottom: 8 }}>{statusLine}</div>}
+      {statusLine && <div style={{ fontSize: 15, lineHeight: "22px", color: theme.text.primary, fontWeight: count !== null || status === "paused" ? theme.weight.semibold : theme.weight.regular, marginBottom: 8 }}>{statusLine}</div>}
+      {status === "paused" && pauseMsg && <div style={{ fontSize: 14, lineHeight: "20px", color: theme.text.secondary, marginBottom: 8 }}>{pauseMsg}</div>}
       {status === "error" && <div style={{ fontSize: 15, lineHeight: "22px", color: theme.text.primary, border: `1px solid ${theme.border.default}`, borderRadius: theme.radius.lg, padding: 12, marginBottom: 12 }}>{err}</div>}
       {status !== "error" && err && <div style={{ fontSize: 14, lineHeight: "20px", color: theme.text.secondary, marginBottom: 8 }}>{err}</div>}
       {status !== "error" && (
@@ -1100,34 +1284,50 @@ function ReadAloud({ text, norm, onDone, onSkip }: { text: string; norm: number;
           <p key={pi} style={{ margin: "0 0 14px 0" }}>
             {p.map((d: number) => {
               const s = live.dstat[d];
-              const cur = status === "listening" && d === live.cursor;
+              const cur = (status === "listening" || status === "paused") && d === live.cursor;
               const mk = markFor(s, live.pauseGap[d] > 0);
+              const fl = flagged(d);
               return (
-                <span key={d} data-cur={cur ? "1" : "0"} style={{ color: colorFor(s), textDecoration: s === "skip" ? "line-through" : cur ? "underline" : "none", background: cur ? theme.fill.accentSubtle : "transparent", borderRadius: 4, padding: "2px 1px", fontWeight: cur ? theme.weight.semibold : theme.weight.regular }}>
-                  {model.words[d]}{mk ? <sup style={{ fontSize: 11, marginLeft: 1 }}>{mk}</sup> : null}{" "}
+                <span key={d} data-cur={cur ? "1" : "0"} data-d={d} role={fl ? "button" : undefined} onClick={fl ? () => openReview(d) : undefined} style={{ color: colorFor(s), textDecoration: s === "skip" ? "line-through" : cur || fl ? "underline" : "none", background: cur ? theme.fill.accentSubtle : "transparent", borderRadius: 4, padding: "2px 1px", fontWeight: cur ? theme.weight.semibold : theme.weight.regular, cursor: fl ? "pointer" : "inherit" }}>
+                  {cur && status === "paused" ? "▶ " : ""}{model.words[d]}{mk ? <sup style={{ fontSize: 11, marginLeft: 1 }}>{mk}</sup> : null}{" "}
                 </span>
               );
             })}
           </p>
         ))}
       </div>
-      <div style={{ fontSize: 13, lineHeight: "18px", color: theme.text.tertiary, margin: "8px 0" }}>Green = read right · red × = misread · gray – = skipped · orange ↺ = stumble · ‖ = long pause before the word</div>
+      <div style={{ fontSize: 13, lineHeight: "18px", color: theme.text.tertiary, margin: "8px 0" }}>Green = read right · red × = misread · gray – = skipped · orange ↺ = stumble · ‖ = long pause before the word{status === "paused" ? " · tap a flagged word to hear it and re-read it" : ""}</div>
       {heardTail && <div style={{ fontSize: 14, lineHeight: "20px", color: theme.text.secondary, marginBottom: 12 }}>{`Heard: …${heardTail}`}</div>}
+      {status === "paused" && askFinish && (
+        <div style={{ fontSize: 15, lineHeight: "22px", color: theme.text.primary, border: `1px solid ${theme.border.default}`, borderRadius: theme.radius.lg, padding: 12, marginBottom: 12 }}>
+          {`You've read ${Math.min(live.cursor, nW)} of ${nW} words. If you finish now, the rest counts as skipped and you'll go to the questions. Keep reading, or confirm you're finished.`}
+        </div>
+      )}
+      {status === "paused" && review && (
+        <div style={{ border: `1px solid ${theme.border.default}`, borderRadius: theme.radius.xl, padding: 12, marginBottom: 12 }}>
+          <div style={{ fontSize: 15, lineHeight: "22px", color: theme.text.primary, fontWeight: theme.weight.semibold, marginBottom: 8 }}>Fix your mistakes so far. Your place in the passage is saved.</div>
+          <FixReview key={review.k} text={text} result={review.r} startAt={review.sel} onUpdate={(r: OralResult) => { recordFixes(r); setReview((prev: { r: OralResult; sel: number; k: number } | null) => (prev ? { ...prev, r } : prev)); }} />
+        </div>
+      )}
       <ButtonRow>
         {status === "idle" && <Button label="Start reading aloud" icon="play" variant="primary" onClick={start} />}
-        {status === "listening" && <Button label="Done" variant="primary" onClick={finish} />}
+        {status === "listening" && <Button label="Done" variant="primary" onClick={pressDone} />}
+        {status === "paused" && <Button label="Continue reading from here" icon="play" variant="primary" onClick={resume} />}
+        {status === "paused" && !review && cnt.mis + cnt.skip + cnt.stumble > 0 && <Button label="Review mistakes so far" onClick={() => openReview()} />}
+        {status === "paused" && review && <Button label="Close review" onClick={() => setReview(null)} />}
+        {status === "paused" && <Button label="I'm finished with this passage" onClick={finish} />}
         {status === "error" && hasSR && <Button label="Try again" icon="refresh" onClick={start} />}
-        {onSkip && status !== "done" && <Button label="Skip read-aloud" onClick={() => { activeRef.current = false; stopRec(); onSkip(); }} />}
+        {onSkip && status !== "done" && <Button label="Skip read-aloud" onClick={() => { activeRef.current = false; genRef.current++; stopRec(); onSkip(); }} />}
       </ButtonRow>
     </div>
   );
 }
 
-function FixReview({ text, result, onUpdate }: { text: string; result: OralResult; onUpdate: (r: OralResult) => void }) {
+function FixReview({ text, result, onUpdate, startAt }: { text: string; result: OralResult; onUpdate: (r: OralResult) => void; startAt?: number }) {
   const theme = useGrokTheme();
   const model = useMemo(() => buildModel(text), [text]);
   const flags = result.flags;
-  const [sel, setSel] = useState<number>(0);
+  const [sel, setSel] = useState<number>(startAt || 0);
   const [listening, setListening] = useState<boolean>(false);
   const [heard, setHeard] = useState<string>("");
   const [msg, setMsg] = useState<string>("");
@@ -1288,7 +1488,7 @@ function MicTest() {
   );
 }
 
-function Flashcards({ cards, onMark }: { cards: VocabCard[]; onMark: (word: string, known: boolean) => void }) {
+function Flashcards({ cards, onMark }: { cards: VocabCard[]; onMark: (card: VocabCard, known: boolean) => void }) {
   const theme = useGrokTheme();
   const [all, setAll] = useState<boolean>(false);
   const [i, setI] = useState<number>(0);
@@ -1321,8 +1521,8 @@ function Flashcards({ cards, onMark }: { cards: VocabCard[]; onMark: (word: stri
       )}
       <ButtonRow>
         {card && !flip && <Button label="Flip" variant="primary" onClick={() => setFlip(true)} />}
-        {card && flip && <Button label="I know it" variant="primary" onClick={() => { onMark(card.word, true); setFlip(false); }} />}
-        {card && flip && <Button label="Still learning" onClick={() => { onMark(card.word, false); next(); }} />}
+        {card && flip && <Button label="I know it" variant="primary" onClick={() => { onMark(card, true); setFlip(false); }} />}
+        {card && flip && <Button label="Still learning" onClick={() => { onMark(card, false); next(); }} />}
         {card && <Button label="Hear it" icon="play" onClick={() => speak([{ text: card.word, rate: 0.8 }, { text: syllables(card.word).join(", "), rate: 0.6 }])} />}
         {card && <Button label="Next" onClick={next} />}
       </ButtonRow>
@@ -1365,8 +1565,8 @@ export default function App() {
   const [boot] = useState(() => loadStore());
   const [store, setStore] = useState<Store>(boot.store);
   const [saveOk, setSaveOk] = useState<boolean>(boot.ok);
-  const [user, setUser] = useState<string | null>(boot.store.last && boot.store.profiles[boot.store.last] ? boot.store.last : null);
-  const [screen, setScreen] = useState<Screen>(boot.store.last && boot.store.profiles[boot.store.last] ? "dashboard" : "signin");
+  const [user, setUser] = useState<string | null>(boot.store.last && hasProfile(boot.store.profiles, boot.store.last) ? boot.store.last : null);
+  const [screen, setScreen] = useState<Screen>(boot.store.last && hasProfile(boot.store.profiles, boot.store.last) ? "dashboard" : "signin");
   const [nameInput, setNameInput] = useState<string>("");
   const [test, setTest] = useState<TestState | null>(null);
   const [habits, setHabits] = useState<Record<string, string>>({});
@@ -1385,8 +1585,12 @@ export default function App() {
   const srOk = getSR() !== null;
 
   useEffect(() => { setSaveOk(saveStore(store)); }, [store]);
+  // Between passages the test is saved, so a reload (or iPhone reloading the tab after a permission change) doesn't lose finished passages.
+  useEffect(() => {
+    if (user && test && screen === "test" && test.phase === "intro" && test.attempts.length > 0) saveResume(user, { test: { ...test, phase: "intro" }, habits });
+  }, [user, test, screen, habits]);
 
-  const profile: Profile | null = user ? store.profiles[user] || null : null;
+  const profile: Profile | null = user && hasProfile(store.profiles, user) ? store.profiles[user] : null;
   const update = (fn: (p: Profile) => Profile) => {
     if (!user) return;
     setStore((s: Store) => ({ ...s, profiles: { ...s.profiles, [user]: fn(s.profiles[user]) } }));
@@ -1398,7 +1602,7 @@ export default function App() {
     const key = name.toLowerCase();
     setStore((s: Store) => ({
       last: key,
-      profiles: s.profiles[key] ? s.profiles : { ...s.profiles, [key]: { name, created: new Date().toISOString(), tests: [], vocab: {}, practice: [] } },
+      profiles: hasProfile(s.profiles, key) ? s.profiles : { ...s.profiles, [key]: { name, created: new Date().toISOString(), tests: [], vocab: {}, practice: [], oralPractice: [] } },
     }));
     setUser(key); setScreen("dashboard"); setNameInput("");
   };
@@ -1407,6 +1611,7 @@ export default function App() {
   const newTest = (): TestState => ({ current: 2, attempts: [], phase: "intro", start: 0, seconds: 0, tapped: [], answers: [-1, -1, -1, -1, -1], note: "", mode: srOk ? "aloud" : "silent", oral: null });
   const startTest = () => {
     const prev = profile && profile.tests.length ? profile.tests[profile.tests.length - 1].habits : {};
+    if (user) saveResume(user, null);
     setTest(newTest()); setHabits({ ...prev }); setScreen("habits");
   };
 
@@ -1415,7 +1620,7 @@ export default function App() {
     update((p: Profile) => {
       const vocab = { ...p.vocab };
       const add = (w: string, ps: Passage, source: string) => {
-        if (!w) return;
+        if (!w || /^[0-9]+$/.test(w)) return;
         if (!vocab[w]) vocab[w] = { word: w, context: sentenceWith(ps.text, w), def: lookupDef(ps, w), known: false, source };
         else vocab[w] = { ...vocab[w], known: false };
       };
@@ -1431,6 +1636,7 @@ export default function App() {
       });
       return { ...p, tests: [...p.tests, rec], vocab };
     });
+    if (user) saveResume(user, null);
     setViewId(rec.id); setTest(null); setScreen("results");
   };
 
@@ -1456,7 +1662,7 @@ export default function App() {
   };
 
   const logPractice = () => update((p: Profile) => (p.practice.includes(todayKey()) ? p : { ...p, practice: [...p.practice, todayKey()] }));
-  const markWord = (word: string, known: boolean) => update((p: Profile) => ({ ...p, vocab: { ...p.vocab, [word]: { ...p.vocab[word], known } } }));
+  const markWord = (card: VocabCard, known: boolean) => update((p: Profile) => ({ ...p, vocab: { ...p.vocab, [card.word]: { ...(p.vocab[card.word] || card), known } } }));
   const savePractice = (key: string, r: OralResult) => update((p: Profile) => ({ ...p, oralPractice: [...(p.oralPractice || []), { key, date: new Date().toISOString(), accuracy: r.accuracy, wcpm: r.wcpm, fluency: r.fluency }] }));
 
   const latest: TestRecord | null = profile && profile.tests.length ? profile.tests[profile.tests.length - 1] : null;
@@ -1529,7 +1735,7 @@ export default function App() {
         </Section>
         <Section heading="Word bank flashcards">
           <Text>{profile && Object.keys(profile.vocab).length ? "Built from the words you tapped, misread, stumbled or paused on, and the word questions you missed. Tap Hear it to hear the word said slowly and split into syllables." : "Starter words from your test passages. Words you tap, misread or pause on in a test get added here."}</Text>
-          <Flashcards cards={cards} onMark={(word: string, known: boolean) => { if (profile && profile.vocab[word]) markWord(word, known); }} />
+          <Flashcards cards={cards} onMark={(card: VocabCard, known: boolean) => markWord(card, known)} />
         </Section>
         <Section heading="One-sentence main idea drill">
           <Text>{`From “${md.from}”. Read the paragraph, then write its main point in one sentence: topic + what the writer says about it.`}</Text>
@@ -1577,11 +1783,12 @@ export default function App() {
         <Steps steps={[
           { title: "Adaptive start", detail: "Begin at grade 7; a pass moves up a level, a miss moves down; stop when a pass sits next to a fail." },
           { title: "Passing a level", detail: "80%+ on the questions, and 95%+ read-aloud accuracy when the passage was read out loud." },
-          { title: "Grade estimate", detail: "Highest level passed, plus one when the next level was 60%+. Production: item response theory with calibrated question difficulty and a confidence range." },
+          { title: "Grade estimate", detail: "Highest level passed, plus one when the next level was 60%+ (and 90%+ read-aloud accuracy if it was read out loud). Production: item response theory with calibrated question difficulty and a confidence range." },
           { title: "Speed", detail: "Silent: words ÷ seconds × 60 against silent norms (about 110 wpm at grade 3 to 250 for college). Aloud: words correct per minute against oral norms (about 105 to 165)." },
           { title: "Fluency score", detail: "40% accuracy, 30% words correct per minute vs norm, 30% smoothness (long pauses, restarts, extra words)." },
           { title: "Skill breakdown", detail: "Every question is tagged with one skill; severity = share missed, weighted by how much that skill limits level." },
           { title: "Diagnosis", detail: "Rules combine speed vs norm, accuracy, read-aloud flags, tapped words, stamina and self-reported habits, then rank by impact. Re-read fixes are shown as progress; the first reading is what's scored." },
+          { title: "Mid-passage pauses", detail: "Silence in the middle of a passage never ends it: listening pauses at your exact word, and a review or drill returns you there. Only reaching the end (or confirming you are finished) scores the passage." },
           { title: "Parallel forms", detail: "3+ different passages per level so a retest never reuses text." },
         ]} />
       </Section>
@@ -1696,7 +1903,7 @@ export default function App() {
               <ButtonRow>
                 {srOk && <Button label="Read aloud" icon="play" variant="primary" onClick={() => setTest({ ...test, mode: "aloud", phase: "aloud", oral: null })} />}
                 <Button label="Read silently" variant={srOk ? "quiet" : "primary"} onClick={() => setTest({ ...test, mode: "silent", phase: "reading", start: Date.now() })} />
-                <Button label="Quit test" onClick={() => { setTest(null); setScreen("dashboard"); }} />
+                <Button label="Quit test" onClick={() => { if (user) saveResume(user, null); setTest(null); setScreen("dashboard"); }} />
               </ButtonRow>
             </>
           )}
@@ -1803,7 +2010,7 @@ export default function App() {
         </Section>
         {renderDrills(an)}
         <Section heading="Your scores">
-          <Text>{`Estimated ${gradeText(an.grade)} reading level, from the hardest passage you passed with 80% or more on the questions${o ? " and 95% or more read-aloud accuracy" : ""}.`}</Text>
+          <Text>{viewed.attempts.some((a: Attempt) => passes(a)) ? `Estimated ${gradeText(an.grade)} reading level, from the hardest passage you passed with 80% or more on the questions${o ? " and 95% or more read-aloud accuracy" : ""}.` : `You didn't pass the easiest passage yet, so your level is estimated as ${gradeText(an.grade)}. Passing needs 80% or more on the questions${o ? " and 95% or more read-aloud accuracy" : ""}. Work the fix plan and retest.`}</Text>
           <Metrics metrics={[
             { value: gradeLabel(an.grade), label: "Reading level" },
             { value: `${an.wpm} wpm`, label: an.speedKind === "aloud" ? "Speed reading aloud" : "Reading speed", detail: `About ${an.norm} is typical at this level` },
@@ -1865,6 +2072,7 @@ export default function App() {
   const latestAn = latest ? analyze(latest) : null;
   const latestTop = latest && latestAn ? buildProblems(latestAn, latest)[0] : null;
   const backup = JSON.stringify(profile);
+  const resumeRec = loadResume(user);
   return (
     <Page title={`Welcome, ${profile.name}`} summary={latestAn ? `Your latest level: ${gradeLabel(latestAn.grade)}. Keep working your fix plan, then retest.` : "Take the reading test to get your level and a fix plan built around your results."}>
       {header}
@@ -1872,7 +2080,8 @@ export default function App() {
         {latestTop && <Callout lead={`Fix first: ${latestTop.title}`}>{`Today: ${latestTop.daily}.`}</Callout>}
         {!latest && <Text>The test takes about 10–15 minutes: 2–4 short passages read out loud (or silently), a quick mistake review, questions after each, then your fix plan.</Text>}
         <ButtonRow>
-          <Button label={latest ? "Retest" : "Take the reading test"} icon="play" variant="primary" onClick={startTest} />
+          {resumeRec && <Button label={`Resume your test (passage ${resumeRec.test.attempts.length + 1})`} icon="play" variant="primary" onClick={() => { setTest({ ...resumeRec.test, phase: "intro" }); setHabits(resumeRec.habits || {}); setScreen("test"); }} />}
+          <Button label={latest ? "Retest" : "Take the reading test"} icon="play" variant={resumeRec ? undefined : "primary"} onClick={startTest} />
           {latest && <Button label="Open my fix plan" onClick={() => { setViewId(latest.id); setScreen("results"); }} />}
           <Button label="Practice drills" onClick={() => setScreen("drills")} />
         </ButtonRow>
@@ -1899,8 +2108,8 @@ export default function App() {
         <Input label="Restore from a backup code" value={restore} onChange={setRestore} placeholder="Paste a backup code" action={{ label: "Restore", onClick: () => {
           try {
             const p = JSON.parse(restore) as Profile;
-            if (!p || typeof p.name !== "string" || !Array.isArray(p.tests)) throw new Error("bad");
-            const key = p.name.toLowerCase();
+            if (!validProfile(p)) throw new Error("bad");
+            const key = p.name.trim().replace(/\s+/g, " ").toLowerCase();
             setStore((s: Store) => ({ last: key, profiles: { ...s.profiles, [key]: { name: p.name, created: p.created || new Date().toISOString(), tests: p.tests, vocab: p.vocab || {}, practice: p.practice || [], oralPractice: p.oralPractice || [] } } }));
             setUser(key); setRestore(""); setRestoreMsg(`Restored ${p.tests.length} test${p.tests.length === 1 ? "" : "s"} for ${p.name}.`);
           } catch (e) { setRestoreMsg("That code didn't work. Copy the whole code and try again."); }
@@ -1912,3 +2121,5 @@ export default function App() {
     </Page>
   );
 }
+
+export { PASSAGES, analyze, buildProblems, align, alignSegs, buildModel, readStats, buildOral, speechTokens, normTokens, passes, gradeLabel };

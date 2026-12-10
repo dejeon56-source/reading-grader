@@ -30,7 +30,7 @@ export function Section({ heading, caption, collapsible, defaultOpen = true, id,
   return (
     <section className="section" id={id}>
       {heading && (collapsible
-        ? <button type="button" className="sec-toggle" onClick={() => setOpen(!open)} aria-expanded={open}><h2>{heading}</h2><span className="chev">{open ? "▾" : "▸"}</span></button>
+        ? <button type="button" className="sec-toggle" onClick={() => setOpen(!open)} aria-expanded={open}><h2>{heading}</h2><span className="chev" aria-hidden="true">{open ? "▾" : "▸"}</span></button>
         : <h2>{heading}</h2>)}
       {caption && <div className="caption">{caption}</div>}
       {open && <div className="sec-body">{children}</div>}
